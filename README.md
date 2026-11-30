@@ -1,6 +1,126 @@
 # Rebase Bot
 
-Rebase Bot is a tool that allows you to synchronize code between repositories using `git rebase` command and then create a PR in GitHub. The work is based on ShiftStack's [merge bot](https://github.com/shiftstack/merge-bot/tree/main/src/merge_bot).
+Rebase Bot synchronizes downstream GitHub repositories with their upstream
+sources and creates or updates pull requests with the result. It is based on
+ShiftStack's [merge bot](https://github.com/shiftstack/merge-bot/tree/main/src/merge_bot).
+
+## Overview
+
+Rebasebot works with three repository/branch pairs:
+
+- **source**: The upstream code to synchronize with. This can be any Git repository.
+- **dest**: The downstream GitHub branch receiving the pull request.
+- **rebase**: A branch in an intermediate GitHub repository, usually a fork, where
+  the bot publishes the proposed changes.
+
+The default **replay** mode starts from the upstream tree and replays downstream
+commits, called *carries*, before running regeneration hooks. Commit-message tags
+can tell the bot which changes to keep, discard, or retire once they land
+upstream. This lets a fork retain its integration changes without repeatedly
+carrying obsolete patches or generated files.
+
+Replay mode also records a synthetic merge that preserves downstream ancestry
+while using the upstream tree as its baseline. The bot uses this history to
+identify carries on subsequent runs; it does not simply apply the current diff
+between upstream and downstream.
+
+Alternatively, [merge synchronization](#merge-synchronization) merges upstream
+into downstream without filtering or replaying carries. Choose this mode if you
+want ordinary merge history rather than a maintained downstream patch stack.
+
+## Quick start
+
+> **Note:** Rebasebot is typically run automatically through Prow, not on a
+> developer's workstation. The local steps below are for demonstration purposes,
+> to show how the tool works and how its options fit together. For a CI example,
+> see [examples of usage](#examples-of-usage).
+
+The following example uses replay mode with explicit commit filtering.
+
+1. Install from a checkout with Python 3.11 or newer:
+
+   ```sh
+   python3 -m venv env
+   . env/bin/activate
+   python -m pip install .
+   rebasebot --help
+   ```
+
+2. Choose the three repository/branch pairs and configure Git's committer name
+   and email, or pass `--git-username` and `--git-email`.
+   Store a GitHub token in a protected file using your secret manager. The token
+   must allow the required repository reads, pushing to the intermediate fork,
+   and creating pull requests against downstream. Pass the **file path**, not
+   the token itself, to `--github-user-token`. For CI deployments, see
+   [application credentials](#application-credentials-mode).
+
+3. Audit downstream commits using the [tag rules](#tag-policy) below. Start with
+   `soft` for an existing fork whose older commits are not all tagged. Use
+   `strict` only after confirming that every required downstream commit is
+   tagged. Neither policy repairs an incorrect historical baseline.
+
+4. Run a local rehearsal, replacing the example repositories and token-file path:
+
+   ```sh
+   rebasebot \
+       --source https://github.com/upstream-org/project:main \
+       --dest downstream-org/project:main \
+       --rebase fork-owner/project:rebase-bot-main \
+       --github-user-token /path/to/github-token-file \
+       --tag-policy soft \
+       --dry-run
+   ```
+
+   A dry run still fetches repositories, uses GitHub APIs, and runs applicable
+   rebase hooks, but does not push or create/update a pull request. Inspect the
+   local `rebase` branch in the bot's [working directory](#custom-rebase-directory)
+   and run the downstream project's tests. If dest already contains source, the
+   bot may skip replay; [force an explicit replay](#force-an-explicit-replay)
+   only when that is intended.
+
+5. Configure any required [post-rebase hooks](#lifecycle-hooks) to regenerate
+   output omitted by `<drop>` commits. For example, `--update-go-modules` enables
+   the built-in Go module update and vendoring hook; project-specific manifests
+   or additional vendor trees may need a custom hook. Hooks that modify files
+   must commit their changes. Repeat the rehearsal with the same hooks used in
+   production, then remove `--dry-run` to publish the branch and pull request.
+   Review the diff and CI results, and merge the PR **with its commit and merge
+   history intact**, rather than squash-merging or rebasing it.
+
+## Maintaining downstream carries
+
+Keep durable edits separate from regenerated output. For example, an ownership
+update can consist of these two commits, in order:
+
+```text
+UPSTREAM: <carry>: Update DOWNSTREAM_OWNERS
+UPSTREAM: <drop>: Post change vendoring
+```
+
+The first changes the authoritative ownership files. The second updates only
+copies under vendor directories. On replay, the bot keeps the source edits,
+discards the generated copies, and relies on the configured hooks to recreate
+those copies. Do not put hand-maintained changes in a `<drop>` commit, and do
+not mix generated output into a permanent carry unless it really must be
+replayed. Dependencies needed by later carries must survive filtering.
+
+Commit messages alone are not enough: **preserve the replay baseline**. Avoid
+squash-merging rebasebot PRs or importing upstream through unrelated manual
+syncs without checking the resulting history. These can remove or supersede the
+baseline the bot uses, causing old carries to be replayed and obsolete files to
+reappear.
+
+If an existing fork has broken replay history, maintainers may need a
+*carry reset*: a two-parent baseline merge retaining the old downstream tip and
+an appropriate upstream commit, with a tree exactly matching that upstream
+parent, followed by commits restoring the complete downstream changes. Separate
+durable carries from disposable generated output as above. This is a history
+repair, not a routine contributor workflow: verify that the final tree is
+unchanged, rehearse the next replay, and preserve the repair's merge history when
+landing it. Simply renaming recent commits does not repair the baseline.
+
+The remaining sections describe repository parameters, authentication, filtering,
+and hooks in detail.
 
 ## Dest and Source parameters
 
