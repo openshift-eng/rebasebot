@@ -33,7 +33,7 @@ from rebasebot.github import GitHubBranch
 from rebasebot.pr_body import build_pr_body
 from rebasebot.prow import ProwJobContext
 from rebasebot.rebase_summary import RebaseSummary
-from rebasebot.slack import _build_slack_blocks
+from rebasebot.slack import SlackNotifier, _build_slack_blocks
 
 from .conftest import CommitBuilder
 
@@ -424,17 +424,22 @@ class TestReportResult:
             ),
         ],
     )
+    @pytest.mark.parametrize("mode", ["all", "changes", "errors", "none"])
+    @patch("rebasebot.slack.requests.post")
     @patch("logging.info")
     def test_report_result(
         self,
         mocked_logging_info,
+        mocked_post,
+        mode,
         needs_rebase,
         pr_required,
         pr_available,
         pr_url,
         slack_message,
     ):
-        notify_slack = MagicMock()
+        notifier = SlackNotifier("test://webhook", ProwJobContext(None, None, None), mode)
+        notify_slack = MagicMock(wraps=notifier.notify)
 
         _report_result(
             needs_rebase,
@@ -446,7 +451,9 @@ class TestReportResult:
         )
 
         mocked_logging_info.assert_called_once_with(slack_message)
-        notify_slack.assert_called_once_with(slack_message, "✅")
+        event = "noop" if "already contains the latest changes" in slack_message else "success"
+        notify_slack.assert_called_once_with(slack_message, "✅", event=event)
+        assert mocked_post.call_count == int(mode == "all" or (mode == "changes" and event == "success"))
 
 
 class TestNotifySlackError:
@@ -456,7 +463,7 @@ class TestNotifySlackError:
 
         notify_slack_error(notifier, "Something went wrong", ex)
 
-        notifier.notify.assert_called_once_with("Something went wrong:\n```manual fix needed```", "🖐️")
+        notifier.notify.assert_called_once_with("Something went wrong:\n```manual fix needed```", "🖐️", event="error")
 
     def test_lifecycle_hook_exception_uses_hand_emoji(self):
         notifier = MagicMock()
@@ -464,7 +471,7 @@ class TestNotifySlackError:
 
         notify_slack_error(notifier, "Hook error", ex)
 
-        notifier.notify.assert_called_once_with("Hook error:\n```hook failed```", "🖐️")
+        notifier.notify.assert_called_once_with("Hook error:\n```hook failed```", "🖐️", event="error")
 
     def test_plain_exception_uses_cross_emoji(self):
         notifier = MagicMock()
@@ -472,7 +479,7 @@ class TestNotifySlackError:
 
         notify_slack_error(notifier, "Something went wrong", ex)
 
-        notifier.notify.assert_called_once_with("Something went wrong:\n```boom```", "❌")
+        notifier.notify.assert_called_once_with("Something went wrong:\n```boom```", "❌", event="error")
 
     def test_http_error_appends_response_text(self):
         notifier = MagicMock()
@@ -487,6 +494,7 @@ class TestNotifySlackError:
             "Failed to create a pull request:\n```422 Client Error```\nResponse:\n```"
             '{"message":"Validation Failed"}```',
             "❌",
+            event="error",
         )
 
     def test_http_error_without_response_omits_response_block(self):
@@ -499,6 +507,7 @@ class TestNotifySlackError:
         notifier.notify.assert_called_once_with(
             "Failed to create a pull request:\n```422 Client Error```",
             "❌",
+            event="error",
         )
 
     def test_non_http_error_omits_response_block(self):
@@ -507,7 +516,7 @@ class TestNotifySlackError:
 
         notify_slack_error(notifier, "Something went wrong", ex)
 
-        notifier.notify.assert_called_once_with("Something went wrong:\n```boom```", "❌")
+        notifier.notify.assert_called_once_with("Something went wrong:\n```boom```", "❌", event="error")
 
 
 class TestRunSlackErrorMessages:
@@ -540,7 +549,7 @@ class TestRunSlackErrorMessages:
         http_error.response = mock_response
         mocked_create_pr.side_effect = http_error
 
-        args = MagicMock(sync_mode="replay", force_rebase=False)
+        args = MagicMock(sync_mode="replay", force_rebase=False, slack_notify="all")
         args.source = source
         args.source_repo = None
         args.dest = dest
