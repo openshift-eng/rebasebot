@@ -128,6 +128,19 @@ If you want to be notified in Slack about the status of recent rebases, you can 
 ...
 ```
 
+Use `--slack-notify` to choose which outcomes send notifications:
+
+- `all` (default): successes, errors, and no-ops.
+- `changes`: PRs created or updated, and errors; skip no-op notifications.
+- `errors`: errors and conditions requiring manual intervention only.
+- `none`: disable Slack notifications.
+
+For example, add `--slack-notify=changes` to suppress the “already contains the
+latest changes” messages. An unchanged existing PR or a rebase that produces no
+changes is a no-op; hook-generated changes that create or update a PR still
+produce success notifications. Ordinary job logs are unaffected. A webhook must
+still be configured, and rehearsal runs never send Slack notifications.
+
 ### Tag policy
 
 This option allows to manage UPSTREAM commit message tags policy.
