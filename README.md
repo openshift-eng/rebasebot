@@ -1,6 +1,289 @@
 # Rebase Bot
 
-Rebase Bot is a tool that allows you to synchronize code between repositories using `git rebase` command and then create a PR in GitHub. The work is based on ShiftStack's [merge bot](https://github.com/shiftstack/merge-bot/tree/main/src/merge_bot).
+Rebase Bot synchronizes downstream GitHub repositories with their upstream
+sources and creates or updates pull requests with the result. It is based on
+ShiftStack's [merge bot](https://github.com/shiftstack/merge-bot/tree/main/src/merge_bot).
+
+## Overview
+
+Rebasebot works with three repository/branch pairs:
+
+- **source**: The upstream code to synchronize with. This can be any Git repository.
+- **dest**: The downstream GitHub branch receiving the pull request.
+- **rebase**: A branch in an intermediate GitHub repository, usually a fork, where
+  the bot publishes the proposed changes.
+
+The default **replay** mode starts from the upstream tree and replays downstream
+commits, called *carries*, before running regeneration hooks. Commit-message tags
+can tell the bot which changes to keep, discard, or retire once they land
+upstream. This lets a fork retain its integration changes without repeatedly
+carrying obsolete patches or generated files.
+
+Replay mode also records a synthetic merge that preserves downstream ancestry
+while using the upstream tree as its baseline. The bot uses this history to
+identify carries on subsequent runs; it does not simply apply the current diff
+between upstream and downstream.
+
+Alternatively, [merge synchronization](#merge-synchronization) merges upstream
+into downstream without filtering or replaying carries. Choose this mode if you
+want ordinary merge history rather than a maintained downstream patch stack.
+
+## Quick start
+
+> **Note:** Rebasebot is typically run automatically through Prow, not on a
+> developer's workstation. The local steps below are for demonstration purposes,
+> to show how the tool works and how its options fit together. For a CI example,
+> see [examples of usage](#examples-of-usage).
+
+The following example uses replay mode with explicit commit filtering.
+
+1. Install from a checkout with Python 3.11 or newer:
+
+   ```sh
+   python3 -m venv env
+   . env/bin/activate
+   python -m pip install .
+   rebasebot --help
+   ```
+
+2. Choose the three repository/branch pairs and configure Git's committer name
+   and email, or pass `--git-username` and `--git-email`.
+   Store a GitHub token in a protected file using your secret manager. The token
+   must allow the required repository reads, pushing to the intermediate fork,
+   and creating pull requests against downstream. Pass the **file path**, not
+   the token itself, to `--github-user-token`. For CI deployments, see
+   [application credentials](#application-credentials-mode).
+
+3. Audit downstream commits using the [tag rules](#tag-policy) below. Start with
+   `soft` for an existing fork whose older commits are not all tagged. Use
+   `strict` only after confirming that every required downstream commit is
+   tagged. Neither policy repairs an incorrect historical baseline.
+
+4. Run a local rehearsal, replacing the example repositories and token-file path:
+
+   ```sh
+   rebasebot \
+       --source https://github.com/upstream-org/project:main \
+       --dest downstream-org/project:main \
+       --rebase fork-owner/project:rebase-bot-main \
+       --github-user-token /path/to/github-token-file \
+       --tag-policy soft \
+       --dry-run
+   ```
+
+   A dry run still fetches repositories, uses GitHub APIs, and runs applicable
+   rebase hooks, but does not push or create/update a pull request. Inspect the
+   local `rebase` branch in the bot's [working directory](#custom-rebase-directory)
+   and run the downstream project's tests. If dest already contains source, the
+   bot may skip replay; [force an explicit replay](#force-an-explicit-replay)
+   only when that is intended.
+
+5. Configure any required [post-rebase hooks](#lifecycle-hooks) to regenerate
+   output omitted by `<drop>` commits. For example, `--update-go-modules` enables
+   the built-in Go module update and vendoring hook; project-specific manifests
+   or additional vendor trees may need a custom hook. Hooks that modify files
+   must commit their changes. Repeat the rehearsal with the same hooks used in
+   production, then remove `--dry-run` to publish the branch and pull request.
+   Review the diff and CI results, and merge the PR **with its commit and merge
+   history intact**, rather than squash-merging or rebasing it.
+
+## Maintaining downstream carries
+
+Keep durable edits separate from regenerated output. For example, an ownership
+update can consist of these two commits, in order:
+
+```text
+UPSTREAM: <carry>: Update DOWNSTREAM_OWNERS
+UPSTREAM: <drop>: Post change vendoring
+```
+
+The first changes the authoritative ownership files. The second updates only
+copies under vendor directories. On replay, the bot keeps the source edits,
+discards the generated copies, and relies on the configured hooks to recreate
+those copies. Do not put hand-maintained changes in a `<drop>` commit, and do
+not mix generated output into a permanent carry unless it really must be
+replayed. Dependencies needed by later carries must survive filtering.
+
+Commit messages alone are not enough: **preserve the replay baseline**. Avoid
+squash-merging rebasebot PRs or importing upstream through unrelated manual
+syncs without checking the resulting history. These can remove or supersede the
+baseline the bot uses, causing old carries to be replayed and obsolete files to
+reappear.
+
+If an existing fork has broken replay history, maintainers may need a
+*carry reset*: a two-parent baseline merge retaining the old downstream tip and
+an appropriate upstream commit, with a tree exactly matching that upstream
+parent, followed by commits restoring the complete downstream changes. Separate
+durable carries from disposable generated output as above. This is a history
+repair, not a routine contributor workflow: verify that the final tree is
+unchanged, rehearse the next replay, and preserve the repair's merge history when
+landing it. Simply renaming recent commits does not repair the baseline.
+
+For maintainer workflows, see [onboarding an existing repository](#onboarding-an-existing-repository)
+and [changing the targeted upstream version](#changing-the-targeted-upstream-version).
+The remaining sections describe repository parameters, authentication, filtering,
+and hooks in detail.
+
+## Onboarding an existing repository
+
+An existing downstream fork does not need to discard its history to adopt
+rebasebot. It does need a replayable set of carries and a baseline that lets the
+bot distinguish those carries from old upstream imports. This section covers
+replay mode; use [merge synchronization](#merge-synchronization) instead if you
+want to retain ordinary merges without maintaining a carry stack.
+
+1. **Inventory the current fork.** Identify the upstream branch or tag that the
+   fork currently tracks, its downstream-only source changes, and its generated
+   output. Fetch both histories and inspect their merge base and downstream
+   commits. Do not assume the latest upstream tip is the right starting point:
+   onboarding and upgrading upstream are separate operations.
+
+2. **Decide whether the history is already suitable.** Without a recognized
+   rebasebot baseline, the bot falls back to the source/dest merge base and
+   considers non-merge commits after that cutoff. A simple fork with a clean
+   patch stack may work as-is. Repeated upstream imports, squashed syncs, or
+   previous manual rebases can instead make it replay obsolete changes. Under
+   `soft`, untagged historical commits are retained; under `strict`, required
+   untagged changes are lost. Neither is a substitute for auditing the result.
+   Histories with no common ancestor need a baseline before replay can work.
+
+3. **Establish a baseline if necessary.** Pause any existing sync automation and
+   work on a separate onboarding branch, preserving the original downstream tip
+   as a local reference for comparison. Choose an upstream commit that represents
+   the fork's existing base and is reachable from the intended source history.
+   If old upstream commits are already ancestors of downstream, a shared commit
+   is generally the appropriate choice; using an older base can turn later
+   upstream changes into apparent carries. Have a maintainer construct a
+   carry-reset series with this shape:
+
+   ```text
+   baseline merge (parents: original downstream tip, chosen upstream commit)
+     -> UPSTREAM: <carry>: Downstream integration
+     -> UPSTREAM: 1234: Patch proposed upstream (if applicable)
+     -> UPSTREAM: <drop>: Regenerate vendor trees and manifests
+   ```
+
+   The baseline merge must have **exactly the upstream parent's tree**, not the
+   result of a normal content merge or an `ours` merge retaining downstream's
+   tree. Its downstream parent preserves the existing history without a force
+   push. The following commits restore the complete current downstream tree:
+   durable integration in `<carry>` commits, proposed upstream patches in
+   numeric-tagged commits, and disposable generated output in `<drop>` commits.
+   Several logically separate carries are fine; a single consolidated carry is
+   not required. Do not publish the intermediate upstream-only tree as the
+   completed onboarding change.
+
+4. **Verify the reset independently of any upgrade.** For a history-only reset,
+   the completed onboarding branch must match the original downstream tree
+   byte-for-byte. For example, after saving the original tip as
+   `onboarding-before`, and naming the baseline merge `onboarding-baseline`:
+
+   ```sh
+   git diff --exit-code onboarding-before HEAD
+   git diff --exit-code 'onboarding-baseline^2' onboarding-baseline
+   git merge-base --is-ancestor onboarding-before HEAD
+   git show --no-patch --format='%H %P' onboarding-baseline
+   ```
+
+   The first two checks must show no changes, the ancestor check must succeed,
+   and the last command must show the two intended parents in order. Also review
+   the contents of each carry/drop commit; matching final trees alone does not
+   prove that filtering and regeneration will reconstruct the fork correctly.
+
+5. **Configure the Prow job.** Set `--source`, `--dest`, and a distinct `--rebase`
+   branch, provision the [GitHub App credentials](#application-credentials-mode),
+   and choose an explicit [tag policy](#tag-policy). A freshly audited, fully
+   tagged stack can use `strict`. Configure hooks that regenerate every omitted
+   artifact, including project-specific manifests and secondary vendor trees.
+   Reference downstream hook scripts through a Git ref such as
+   `git:dest/main:hack/post-rebase.sh`, so they are available even before carries
+   restore them to the working tree. Replace `main` with the actual dest branch.
+
+6. **Rehearse against the onboarding history.** A job still targeting the old
+   dest branch cannot validate an unmerged baseline repair. Publish the completed
+   onboarding branch to GitHub for review, then use a temporary job or a local
+   dry run with `--dest` pointing to that branch. Even a local dry run fetches
+   dest from GitHub; it does not read an unpublished local branch. Use a separate
+   intermediate branch so it cannot overwrite the production rebase PR. If source is already contained in that branch, use
+   [an explicit replay](#force-an-explicit-replay) for this validation; merely
+   running hooks does not exercise carry filtering. Check the selected baseline,
+   carry list, regenerated output, build, and tests. Investigate stale files or
+   unexpectedly large diffs before enabling periodic runs.
+
+7. **Land and enable automation.** Merge the complete onboarding series while
+   preserving both its commits and merge topology. Do not squash or rebase-merge
+   it. Enable or update the production Prow periodic, run it, and verify its first
+   PR before relying on unattended runs. Keep subsequent contributor changes
+   consistent with [the carry conventions](#maintaining-downstream-carries).
+
+## Changing the targeted upstream version
+
+A normal upstream version bump is a **job configuration change**, not a manual
+merge of the new upstream release into downstream. Let rebasebot replay the
+existing carries onto the new source and produce the update PR. A carry reset
+is only needed if the history is unsuitable, not for every release bump.
+
+1. **Choose the new source ref.** A release branch follows future updates on that
+   branch; a release tag pins a particular upstream release. Check compatibility
+   with downstream APIs, dependencies, build images, and generation tools before
+   crossing a release boundary.
+
+2. **Update source selection in the Prow configuration.** For a statically
+   configured source, change the ref after the colon, for example:
+
+   ```diff
+   - --source https://github.com/upstream-org/project:release-1.2
+   + --source https://github.com/upstream-org/project:release-1.3
+   ```
+
+   To pin a release instead, the new value could be
+   `https://github.com/upstream-org/project:v1.3.0`. If the job uses
+   `--source-repo` and `--source-ref-hook`, update the hook or the version-selection
+   input it reads instead; do not add `--source` alongside those options. See
+   [dynamic source selection](#dynamic-source-git-reference-selection).
+
+   Keep `--dest` unchanged when upgrading the same downstream branch. Keep the
+   production `--rebase` branch unless you deliberately want a separate update
+   PR. When creating a new downstream release branch, configure a separate job,
+   dest branch, intermediate branch, and any branch-specific hook refs instead.
+
+3. **Review history and carries against the new source.** Confirm that the
+   previous baseline's upstream parent remains discoverable in the new source
+   repository's fetched history. Switching repositories, rewritten upstream
+   history, or diverging release lines warrants particular care: if the bot
+   falls back to an older merge base, it may replay old imports. Stop and use
+   [the onboarding procedure](#onboarding-an-existing-repository) if a new
+   baseline is needed. Review numeric-tagged patches too: they are retired only
+   when their PR's merge commit is contained in the new source ref. A backport
+   with a different merge commit may need explicit maintainer attention.
+
+4. **Rehearse the updated job before enabling it.** In `openshift/release`, edit
+   the relevant `ci-operator/config/...` configuration and regenerate job files
+   according to that repository's contribution instructions. Open a config PR
+   and request `/pj-rehearse <periodic-job-name>` where supported. A rehearsal
+   without `--dry-run` can still push and update the rebasebot PR: use an isolated
+   intermediate branch for experiments. Alternatively, use the local demo with
+   the new source, production hooks, and `--dry-run`.
+
+   Inspect the resolved source commit, the baseline and replayed carries, the
+   generated diff, and all downstream CI results. Resolve or refresh incompatible
+   carries and adjust regeneration hooks as needed; do not hide a failed upgrade
+   by importing upstream manually or retagging required changes as `<drop>`.
+
+5. **Publish and merge the upstream update.** Land the job configuration change,
+   trigger or wait for the periodic, and review the resulting rebasebot PR.
+   Merge it with its history intact. The job configuration PR selects the source;
+   the separate rebasebot PR actually updates downstream code. Following a moving
+   release branch needs no further config changes for each upstream commit;
+   advancing a pinned tag does.
+
+If the new source is already an ancestor of dest, replay is normally skipped.
+Use `--force-rebase` only when deliberately rebuilding from that source tree;
+`--always-run-hooks` runs hooks on the existing downstream tree and is not an
+upgrade mechanism. Changing the configuration back to an older ref does not by
+itself roll back an already-merged upgrade. An intentional downgrade needs its
+own reviewed recovery plan; forcing a replay onto an older ref can remove
+upstream content.
 
 ## Dest and Source parameters
 
@@ -130,13 +413,37 @@ If you want to be notified in Slack about the status of recent rebases, you can 
 
 ### Tag policy
 
-This option allows to manage UPSTREAM commit message tags policy.
+In replay mode, `--tag-policy` controls how commit-message tags are interpreted:
 
-- `--tag-policy=none` will take all commits into the rebase PR, regardless of their tags, even including `UPSTREAM: <drop>`.
-- `--tag-policy=soft` if the commit has `UPSTREAM: <something>` it will be taken into account, otherwise we keep it.
-- `--tag-policy=strict` is similar to the previous one, but it discards commits without "UPSTREAM:" tags.
+| Policy | Recognized tags | Untagged commits |
+| --- | --- | --- |
+| `none` (default) | Ignored; even `<drop>` commits are replayed | Replayed |
+| `soft` | Applied | Replayed |
+| `strict` | Applied | Discarded |
 
-Default value is `none`.
+With `soft` or `strict`, use these subject formats:
+
+| Subject | Replay behavior |
+| --- | --- |
+| `UPSTREAM: <carry>: Description` | Keep the downstream change on future rebases. |
+| `UPSTREAM: <drop>: Description` | Omit the commit; commonly used for output regenerated by hooks. |
+| `UPSTREAM: 1234: Description` | Keep the patch until upstream PR 1234 is merged and its merge commit is contained in the configured source branch. |
+
+The numeric tag refers to a PR in the **source repository**, not the downstream
+PR. A PR merged into upstream's main branch is not enough if the bot follows a
+release branch that does not contain that merge commit.
+
+Put `UPSTREAM: ` at the very beginning of the commit message, using the exact
+spelling and spacing shown above. Do not prepend a bug ID or another prefix.
+Other tags, such as `UPSTREAM: <fix>:`, cause an error under `soft` or `strict`.
+A malformed prefix may instead be treated as untagged and silently discarded
+under `strict`. Body text and trailers such as `Signed-off-by` do not affect tag
+recognition.
+
+Keep these tags on the individual commits, not just the PR title. Preserve the
+commits when merging so the next run can apply the same rules. See
+[maintaining downstream carries](#maintaining-downstream-carries) for source and
+generated-output separation and baseline requirements.
 
 ### Custom git username and email
 
@@ -149,7 +456,7 @@ By default the bot takes global git username and email to perform the rebase. If
 ...
 ```
 
-### Excplicitly excluding some commits from rebase
+### Explicitly excluding some commits from rebase
 
 If for some reason you don't want to include some commits in your rebase PR, you can explicitly do it with `--exclude-commits` option that specifies a list of excluded commit hash prefixes.
 
