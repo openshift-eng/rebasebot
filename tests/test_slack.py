@@ -54,6 +54,19 @@ class TestBuildSlackBlocks:
 
 
 class TestSlackNotifier:
+    @pytest.mark.parametrize("mode", ["all", "changes", "errors", "none"])
+    @pytest.mark.parametrize("event", ["success", "error", "noop"])
+    @patch("rebasebot.slack.requests.post")
+    def test_notification_policy(self, mocked_post, mode, event):
+        prow_job = ProwJobContext(job_name=None, job_type=None, build_id=None)
+        notifier = SlackNotifier("test://webhook", prow_job, mode)
+
+        # Classification is explicit, independent of message text and emoji.
+        notifier.notify("Same message", "✅", event=event)
+
+        enabled = mode == "all" or (mode == "changes" and event != "noop") or (mode == "errors" and event == "error")
+        assert mocked_post.call_count == int(enabled)
+
     @patch("rebasebot.slack.requests.post")
     def test_rehearsal_run_skips_post(self, mocked_post):
         rehearsal = ProwJobContext(

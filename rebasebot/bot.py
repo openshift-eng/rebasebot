@@ -96,7 +96,7 @@ def notify_slack_error(notifier: SlackNotifier, description: str, ex: Exception)
     message = f"{description}:\n```{ex}```"
     if isinstance(ex, requests.exceptions.HTTPError) and ex.response is not None:
         message += f"\nResponse:\n```{ex.response.text}```"
-    notifier.notify(message, emoji)
+    notifier.notify(message, emoji, event="error")
 
 
 def _needs_rebase(gitwd: git.Repo, source: GitHubBranch, dest: GitHubBranch) -> bool:
@@ -1053,9 +1053,9 @@ def _report_result(  # pylint: disable=R0917
     pr_url: str,
     dest: GitHubBranch,
     *,
-    notify_slack: Callable[[str, str], None],
+    notify_slack: Callable[..., None],
 ) -> None:
-    """Reports the result of sucessful rebasebot run to slack and log."""
+    """Report the result of a successful rebasebot run to Slack and log."""
     label = dest.label
     message = None
     if needs_rebase:
@@ -1090,7 +1090,8 @@ def _report_result(  # pylint: disable=R0917
 
     if message is not None:
         logging.info(message)
-        notify_slack(message, "✅")
+        changed = (needs_rebase and (pr_required or pr_available)) or (bool(pr_url) and pr_required)
+        notify_slack(message, "✅", event="success" if changed else "noop")
 
 
 def _prepare_merge(
@@ -1242,7 +1243,8 @@ def _sync_upstream(
         conflicted_pr_number=pull_req.number if has_conflicts else None,
         preparation_scripts=script_locations,
     )
-    if pull_req.body != body and not pull_req.update(body=body):
+    body_changed = pull_req.body != body
+    if body_changed and not pull_req.update(body=body):
         raise PullRequestUpdateException(f"Error updating body for pull request: {pull_req.html_url}")
 
     if synchronized:
@@ -1250,7 +1252,9 @@ def _sync_upstream(
         return True
     pr_url = pull_req.html_url
     logging.info("Upstream sync PR: %s", pr_url)
-    notifier.notify(f"Upstream sync for `{dest.label}`: <{pr_url}|view PR>", "✅")
+    changed = remote_sha != published or not pr_available or body_changed
+    event = "error" if has_conflicts else ("success" if changed else "noop")
+    notifier.notify(f"Upstream sync for `{dest.label}`: <{pr_url}|view PR>", "✅", event=event)
     return True
 
 
@@ -1277,6 +1281,7 @@ def run(
     prow_job: ProwJobContext | None = None,
     sync_mode: str = "replay",
     force_rebase: bool = False,
+    slack_notify: str = "all",
 ) -> bool:
     """Run Rebase Bot."""
     if sync_mode == "merge" and force_rebase:
@@ -1286,7 +1291,7 @@ def run(
     if prow_job is None:
         prow_job = ProwJobContext.from_env()
 
-    notifier = SlackNotifier(slack_webhook, prow_job)
+    notifier = SlackNotifier(slack_webhook, prow_job, slack_notify)
     manual_intervention_description = (
         f"Manual intervention is needed to rebase {source.web_url} into {dest.ns}/{dest.name}:{dest.branch}"
     )
@@ -1341,6 +1346,7 @@ def run(
                 notifier.notify(
                     f"`{dest.label}` has `rebase/manual` label set on <{pull_req.html_url}|PR> — skipping",
                     "🖐️",
+                    event="error",
                 )
                 return True
 

@@ -67,6 +67,22 @@ def tempfile():
 
 
 class TestCliArgParser:
+    @pytest.mark.parametrize("mode", [None, "all", "changes", "errors", "none"])
+    @patch("rebasebot.cli.bot.run", return_value=True)
+    def test_slack_notify_default_and_forwarding(self, run, get_valid_cli_args, mode):
+        extra_args = {"slack-notify": mode} if mode is not None else {}
+        with patch("sys.argv", ["rebasebot", *get_valid_cli_args(extra_args)]):
+            args = _parse_cli_arguments()
+        assert args.slack_notify == (mode or "all")
+        assert rebasebot_run(args, slack_webhook=None, github_app_wrapper=MagicMock())
+        assert run.call_args.kwargs["slack_notify"] == (mode or "all")
+
+    def test_slack_notify_rejects_invalid_mode(self, get_valid_cli_args):
+        with patch("sys.argv", ["rebasebot", *get_valid_cli_args({"slack-notify": "invalid"})]):
+            with pytest.raises(SystemExit) as exc:
+                _parse_cli_arguments()
+        assert exc.value.code == 2
+
     def test_sync_mode_defaults_to_replay(self, get_valid_cli_args):
         with patch("sys.argv", ["rebasebot", *get_valid_cli_args()]):
             assert _parse_cli_arguments().sync_mode == "replay"

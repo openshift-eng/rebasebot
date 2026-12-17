@@ -198,6 +198,27 @@ def test_repeat_does_not_push(merge_run, monkeypatch, caplog, conflicts):
     create_pr.assert_called_once()
 
 
+@pytest.mark.parametrize("mode", ["all", "changes", "errors", "none"])
+@pytest.mark.parametrize("conflicts", [False, True])
+def test_merge_slack_policy(merge_run, monkeypatch, mode, conflicts):
+    options, create_pr, dest_repo = merge_run
+    post = MagicMock()
+    monkeypatch.setattr("rebasebot.slack.requests.post", post)
+    options.update(slack_webhook="test://webhook", slack_notify=mode, prow_job=ProwJobContext(None, None, None))
+    CommitBuilder(options["source"]).update_file("test.go", "upstream").commit("upstream advance")
+    if conflicts:
+        CommitBuilder(options["dest"]).update_file("test.go", "downstream").commit("downstream conflict")
+
+    assert bot.run(**options)
+    assert post.call_count == int(mode in ("all", "changes") or (mode == "errors" and conflicts))
+
+    post.reset_mock()
+    dest_repo.pull_requests.return_value = [create_pr.return_value]
+    assert bot.run(**options)
+    # An unchanged clean PR is a no-op; unresolved conflicts still need attention.
+    assert post.call_count == int(mode == "all" or (conflicts and mode in ("changes", "errors")))
+
+
 def test_replaces_upstream_only_branch_with_merge_commit(merge_run):
     options, create_pr, dest_repo = merge_run
     upstream = CommitBuilder(options["source"]).add_file("upstream.txt", "upstream").commit("upstream update")

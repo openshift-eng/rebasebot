@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Literal
 
 import requests
 
@@ -61,13 +62,19 @@ def _message_slack(webhook_url: str | None, msg: str, blocks: list[dict]) -> Non
 class SlackNotifier:
     """Posts formatted Slack messages for Rebase Bot alerts."""
 
-    def __init__(self, webhook_url: str | None, prow_job: ProwJobContext) -> None:
+    def __init__(self, webhook_url: str | None, prow_job: ProwJobContext, notify: str = "all") -> None:
         self._webhook_url = webhook_url
         self._prow_job = prow_job
+        self._events = {
+            "all": {"success", "error", "noop"},
+            "changes": {"success", "error"},
+            "errors": {"error"},
+            "none": set(),
+        }[notify]
 
-    def notify(self, message: str, emoji: str) -> None:
-        """Post a message to Slack, unless this is a rehearsal run or no webhook is configured."""
-        if self._prow_job.is_rehearsal:
+    def notify(self, message: str, emoji: str, *, event: Literal["success", "error", "noop"] = "success") -> None:
+        """Post an enabled event, unless this is a rehearsal run or no webhook is configured."""
+        if self._prow_job.is_rehearsal or event not in self._events:
             return
         blocks = _build_slack_blocks(message, emoji, self._prow_job.log_url)
         _message_slack(self._webhook_url, message, blocks)

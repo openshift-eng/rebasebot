@@ -177,6 +177,13 @@ def _parse_cli_arguments():
         help="The path where credentials for the slack webhook are.",
     )
     parser.add_argument(
+        "--slack-notify",
+        choices=("all", "changes", "errors", "none"),
+        default="all",
+        help="Slack notifications: all (default), changes (successes and errors, excluding no-ops), "
+        "errors (including manual intervention), or none. Does not affect job logs.",
+    )
+    parser.add_argument(
         "--update-go-modules",
         action="store_true",
         default=False,
@@ -401,6 +408,7 @@ def rebasebot_run(args, slack_webhook, github_app_wrapper):
                 git_email=args.git_email,
                 github_app_provider=github_app_wrapper,
                 slack_webhook=slack_webhook,
+                slack_notify=args.slack_notify,
                 tag_policy=args.tag_policy,
                 conflict_policy=args.conflict_policy,
                 bot_emails=args.bot_emails,
