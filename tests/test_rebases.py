@@ -1069,7 +1069,7 @@ fi"""
         self._setup_github_provider(fake_github_provider)
         mocked_push_rebase_branch.return_value = True
 
-        pull_req = MagicMock()
+        pull_req = MagicMock(body="")
         pull_req.title = f"Merge {source.web_url} (abcdefg) into {dest.branch}"
         pull_req.update.return_value = True
         pull_req.html_url = "https://github.com/dest/dest/pull/1"
@@ -1160,7 +1160,7 @@ fi"""
         self._setup_github_provider(fake_github_provider)
         mocked_push_rebase_branch.return_value = True
 
-        pull_req = MagicMock()
+        pull_req = MagicMock(body="")
         pull_req.title = f"Merge {source.web_url} (abcdefg) into {dest.branch}"
         pull_req.update.return_value = True
         pull_req.html_url = "https://github.com/dest/dest/pull/1"

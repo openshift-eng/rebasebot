@@ -448,6 +448,7 @@ class TestReportResult:
             pr_url,
             self.dest,
             notify_slack=notify_slack,
+            changed="already contains the latest changes" not in slack_message,
         )
 
         mocked_logging_info.assert_called_once_with(slack_message)
@@ -677,9 +678,25 @@ class TestUpdatePrTitle:
 
 
 class TestUpdatePrBody:
+    @pytest.mark.parametrize("substantive_change", [False, True])
+    def test_log_refresh_is_not_substantive(self, substantive_change):
+        source = GitHubBranch(url="https://github.com/upstream/repo", ns="upstream", name="repo", branch="main")
+        dest = GitHubBranch(url="https://github.com/downstream/repo", ns="downstream", name="repo", branch="release")
+        summary = RebaseSummary(upstream_commit_count=2)
+        old_job = ProwJobContext("periodic-rebase", "periodic", "1")
+        new_job = ProwJobContext("periodic-rebase", "periodic", "2")
+        body = build_pr_body(summary, source, dest, old_job)
+        if substantive_change:
+            body = "Outdated description\n\n## Logs\n\n" + f"[View job log]({old_job.log_url})"
+        pull_req = MagicMock(body=body)
+
+        assert _update_pr_body(pull_req, summary, source, dest, new_job) is substantive_change
+        pull_req.update.assert_called_once_with(body=build_pr_body(summary, source, dest, new_job))
+
     def test_success(self):
         pull_req = MagicMock()
         pull_req.update.return_value = True
+        pull_req.body = ""
         source = GitHubBranch(url="https://github.com/upstream/repo", ns="upstream", name="repo", branch="main")
         dest = GitHubBranch(url="https://github.com/downstream/repo", ns="downstream", name="repo", branch="release")
         summary = RebaseSummary(upstream_commit_count=2)
@@ -692,6 +709,7 @@ class TestUpdatePrBody:
     def test_failure(self):
         pull_req = MagicMock()
         pull_req.update.return_value = False
+        pull_req.body = ""
         pull_req.html_url = "https://github.com/downstream/repo/pull/1"
         source = GitHubBranch(url="https://github.com/upstream/repo", ns="upstream", name="repo", branch="main")
         dest = GitHubBranch(url="https://github.com/downstream/repo", ns="downstream", name="repo", branch="release")
