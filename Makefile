@@ -42,7 +42,7 @@ install: ## Install into your user python environment.
 
 .PHONY: build
 build: ## Create build tarball
-	$(PYTHON_BIN) -m uv build
+	uv build
 
 .PHONY: help
 help: ## Display this help screen
@@ -55,17 +55,22 @@ clean:
 .PHONY: venv
 venv: ## Create venv
 ifeq ($(IS_CI),false)
-	python -m venv env
+venv: $(VENV_PYTHON)
+
+$(VENV_PYTHON):
+	uv venv env
 endif
 
 # Install dependencies into the local venv.
 .PHONY: deps
 deps: venv
 ifeq ($(IS_CI),false)
-	test -x "$(VENV_PYTHON)" || { echo "Virtualenv creation failed; expected $(VENV_PYTHON)" >&2; exit 1; }
-	VIRTUAL_ENV=$(CURDIR)/env $(PYTHON_BIN) -m pip install uv
-	VIRTUAL_ENV=$(CURDIR)/env $(PYTHON_BIN) -m uv sync --active --locked --extra dev
+	UV_PROJECT_ENVIRONMENT="$(CURDIR)/env" uv sync --locked --extra dev
 else
     # In CI we already are inside a venv, and the source checkout under /go is read-only.
 	uv sync --active --locked --extra dev --no-install-project
+endif
+
+ifeq ($(IS_CI),false)
+unittests lint lint-fix build: deps
 endif
