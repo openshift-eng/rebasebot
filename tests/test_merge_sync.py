@@ -212,11 +212,54 @@ def test_merge_slack_policy(merge_run, monkeypatch, mode, conflicts):
     assert bot.run(**options)
     assert post.call_count == int(mode in ("all", "changes") or (mode == "errors" and conflicts))
 
+    if post.called:
+        text = str(post.call_args)
+        assert ("❌" in text and "conflicts detected" in text) if conflicts else "✅" in text
+
     post.reset_mock()
     dest_repo.pull_requests.return_value = [create_pr.return_value]
+    # Periodic builds refresh their log URL even when Git inputs are unchanged.
+    options["prow_job"] = ProwJobContext("periodic-rebase", "periodic", "2")
     assert bot.run(**options)
+    assert options["prow_job"].log_url in create_pr.return_value.body
     # An unchanged clean PR is a no-op; unresolved conflicts still need attention.
     assert post.call_count == int(mode == "all" or (conflicts and mode in ("changes", "errors")))
+
+
+@pytest.mark.parametrize("needs_rebase", [False, True])
+@pytest.mark.parametrize("push_required", [False, True])
+@pytest.mark.parametrize("metadata_changed", [False, True])
+def test_replay_notifications_follow_publication(merge_run, monkeypatch, needs_rebase, push_required, metadata_changed):
+    options, _, dest_repo = merge_run
+    options.update(sync_mode="replay", always_run_hooks=True, slack_webhook="test://webhook", slack_notify="changes")
+    pr = sync_pr(options)
+    dest_repo.pull_requests.return_value = [pr]
+    monkeypatch.setattr(bot, "_needs_rebase", lambda *args: needs_rebase)
+    monkeypatch.setattr(bot, "_cherrypick_art_pull_request", lambda *args: (None, []))
+    monkeypatch.setattr(bot, "_is_push_required", lambda *args: push_required)
+    monkeypatch.setattr(bot, "_push_rebase_branch", MagicMock())
+    monkeypatch.setattr(bot, "_update_pr_title", lambda *args: False)
+    monkeypatch.setattr(bot, "_update_pr_body", lambda *args: metadata_changed)
+    post = MagicMock()
+    monkeypatch.setattr("rebasebot.slack.requests.post", post)
+
+    assert bot.run(**options)
+    assert post.call_count == int(push_required or metadata_changed)
+
+
+def test_merge_substantive_body_update_notifies(merge_run, monkeypatch):
+    options, create_pr, dest_repo = merge_run
+    options.update(slack_webhook="test://webhook", slack_notify="changes")
+    CommitBuilder(options["source"]).commit("upstream advance")
+    post = MagicMock()
+    monkeypatch.setattr("rebasebot.slack.requests.post", post)
+    assert bot.run(**options)
+    pr = create_pr.return_value
+    dest_repo.pull_requests.return_value = [pr]
+    pr.body += "\n\nStale instructions"
+    post.reset_mock()
+    assert bot.run(**options)
+    post.assert_called_once()
 
 
 def test_replaces_upstream_only_branch_with_merge_commit(merge_run):

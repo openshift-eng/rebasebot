@@ -19,6 +19,7 @@
 import builtins
 import logging
 import os
+import re
 import shutil
 import sys
 from collections import defaultdict
@@ -1007,21 +1008,28 @@ def _push_rebase_branch(gitwd: git.Repo, rebase: GitHubBranch) -> None:
         raise builtins.Exception(f"Error pushing to {rebase}: {result[0].summary}")
 
 
+def _substantive_body(body: str | None) -> str:
+    """Ignore the generated job-log link when comparing PR descriptions."""
+    return re.sub(r"\n\n(?:## Logs\n\n)?\[View job log\]\([^\n]*\)\s*$", "", body or "")
+
+
 def _update_pr_body(
     pull_req: ShortPullRequest,
     summary: RebaseSummary,
     source: GitHubBranch,
     dest: GitHubBranch,
     prow_job: ProwJobContext,
-) -> None:
-    """Regenerate and overwrite the pull request body on every push."""
+) -> bool:
+    """Refresh the body and return whether its substantive content changed."""
     body = build_pr_body(summary, source, dest, prow_job)
+    changed = _substantive_body(pull_req.body) != _substantive_body(body)
     logging.info("Updating pull request body")
     if not pull_req.update(body=body):
         raise PullRequestUpdateException(f"Error updating body for pull request: {pull_req.html_url}")
+    return changed
 
 
-def _update_pr_title(gitwd: git.Repo, pull_req: ShortPullRequest, source: GitHubBranch, dest: GitHubBranch) -> None:
+def _update_pr_title(gitwd: git.Repo, pull_req: ShortPullRequest, source: GitHubBranch, dest: GitHubBranch) -> bool:
     """Updates the pull request title to match the current state of the rebase branch
     Only updates the title if the title contains the word Merge.
     Keeping everything before "Merge" and updating everything after.
@@ -1035,15 +1043,17 @@ def _update_pr_title(gitwd: git.Repo, pull_req: ShortPullRequest, source: GitHub
 
         if computed_title == pull_req.title:
             # No update required
-            return
+            return False
 
         logging.info(f"Updating pull request title: {computed_title}")
         if not pull_req.update(title=computed_title):
             raise PullRequestUpdateException(f"Error updating title for pull request: {pull_req.html_url}")
+        return True
     else:
         logging.info(
             f'Open pull request title "{pull_req.title}" does not match rebasebot format. Keeping the current title.'
         )
+    return False
 
 
 def _report_result(  # pylint: disable=R0917
@@ -1054,6 +1064,7 @@ def _report_result(  # pylint: disable=R0917
     dest: GitHubBranch,
     *,
     notify_slack: Callable[..., None],
+    changed: bool,
 ) -> None:
     """Report the result of a successful rebasebot run to Slack and log."""
     label = dest.label
@@ -1076,7 +1087,7 @@ def _report_result(  # pylint: disable=R0917
         if pr_required and not pr_available:
             # Case 3: No rebase needed, but hooks made changes requiring a new PR.
             message = f"Created a new rebase PR for `{label}` (hooks enabled): <{pr_url}|view PR>"
-        elif pr_required and pr_available:
+        elif changed and pr_available:
             # Case 4: No rebase needed, but hooks made changes to an existing PR.
             message = f"Updated the rebase PR for `{label}` (hooks enabled): <{pr_url}|view PR>"
         elif pr_available:
@@ -1090,7 +1101,6 @@ def _report_result(  # pylint: disable=R0917
 
     if message is not None:
         logging.info(message)
-        changed = (needs_rebase and (pr_required or pr_available)) or (bool(pr_url) and pr_required)
         notify_slack(message, "✅", event="success" if changed else "noop")
 
 
@@ -1243,8 +1253,8 @@ def _sync_upstream(
         conflicted_pr_number=pull_req.number if has_conflicts else None,
         preparation_scripts=script_locations,
     )
-    body_changed = pull_req.body != body
-    if body_changed and not pull_req.update(body=body):
+    body_changed = _substantive_body(pull_req.body) != _substantive_body(body)
+    if pull_req.body != body and not pull_req.update(body=body):
         raise PullRequestUpdateException(f"Error updating body for pull request: {pull_req.html_url}")
 
     if synchronized:
@@ -1254,7 +1264,10 @@ def _sync_upstream(
     logging.info("Upstream sync PR: %s", pr_url)
     changed = remote_sha != published or not pr_available or body_changed
     event = "error" if has_conflicts else ("success" if changed else "noop")
-    notifier.notify(f"Upstream sync for `{dest.label}`: <{pr_url}|view PR>", "✅", event=event)
+    message = f"Upstream sync for `{dest.label}`: <{pr_url}|view PR>"
+    if has_conflicts:
+        message += " — conflicts detected; manual resolution required"
+    notifier.notify(message, "❌" if has_conflicts else "✅", event=event)
     return True
 
 
@@ -1493,6 +1506,7 @@ def run(
     pull_req, pr_available = _is_pr_available(dest_repo, dest, rebase)
     pr_url = pull_req.html_url if pull_req is not None else ""
     pr_required = False
+    changed = False
 
     # Push the rebase branch to the remote repository.
     if push_required:
@@ -1500,6 +1514,7 @@ def run(
         try:
             hooks.execute_scripts_for_hook(hook=lifecycle_hooks.LifecycleHook.PRE_PUSH_REBASE_BRANCH)
             _push_rebase_branch(gitwd, rebase)
+            changed = pr_available
         except LifecycleHookScriptException as ex:
             logging.error(
                 f"Manual intervention is needed to rebase {source.web_url} into {dest.ns}/{dest.name}:{dest.branch}"
@@ -1518,12 +1533,12 @@ def run(
     if pr_available:
         # the branch was rebased, but the open PR already exists, update its title and body.
         try:
-            _update_pr_title(gitwd, pull_req, source, dest)
+            changed = _update_pr_title(gitwd, pull_req, source, dest) or changed
             # Skip only on a fully idle run: rebase_summary is empty there and could
             # clobber a body describing an earlier real rebase. always_run_hooks never
             # populates rebase_summary either, so refreshing on that path is always safe.
             if needs_rebase or always_run_hooks:
-                _update_pr_body(pull_req, rebase_summary, source, dest, prow_job)
+                changed = _update_pr_body(pull_req, rebase_summary, source, dest, prow_job) or changed
         except Exception as ex:
             logging.exception(f"error updating PR {dest.ns}/{dest.name} #{pull_req.id}")
             notify_slack_error(
@@ -1550,6 +1565,7 @@ def run(
                     body=build_pr_body(rebase_summary, source, dest, prow_job),
                 )
                 pr_url = pull_req.html_url
+                changed = True
             else:
                 logging.info("No PR required - no changes between rebase and dest.")
                 pr_url = None
@@ -1570,5 +1586,5 @@ def run(
 
         return False
 
-    _report_result(needs_rebase, pr_required, pr_available, pr_url, dest, notify_slack=notifier.notify)
+    _report_result(needs_rebase, pr_required, pr_available, pr_url, dest, notify_slack=notifier.notify, changed=changed)
     return True
