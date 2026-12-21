@@ -143,13 +143,23 @@ still be configured, and rehearsal runs never send Slack notifications.
 
 ### Tag policy
 
-This option allows to manage UPSTREAM commit message tags policy.
+In replay mode, `--tag-policy` controls how the bot uses `UPSTREAM:` tags
+at the start of downstream commit subjects.
 
-- `--tag-policy=none` will take all commits into the rebase PR, regardless of their tags, even including `UPSTREAM: <drop>`.
-- `--tag-policy=soft` if the commit has `UPSTREAM: <something>` it will be taken into account, otherwise we keep it.
-- `--tag-policy=strict` is similar to the previous one, but it discards commits without "UPSTREAM:" tags.
+- `--tag-policy=none` (default) ignores these tags, including `UPSTREAM: <drop>`.
+- `--tag-policy=soft` applies the tags and keeps untagged commits eligible for replay.
+- `--tag-policy=strict` applies the tags and skips untagged commits.
 
-Default value is `none`.
+With `soft` or `strict`, use `UPSTREAM: <drop>: ...` in the downstream commit
+subject to omit that carry on the next replay. Use `UPSTREAM: <carry>: ...` to
+keep a carry eligible for replay.
+
+Use `UPSTREAM: 1234: ...` to tie retirement to a source pull request.
+The bot skips the carry when GitHub reports that PR 1234 in the source
+repository is merged and the configured source ref contains the merge commit
+SHA reported by GitHub. A merged PR without a reported merge SHA leaves the
+carry eligible for replay. Equivalent content in a backport with a different
+SHA is insufficient for the ancestry check.
 
 ### Custom git username and email
 
@@ -162,15 +172,26 @@ By default the bot takes global git username and email to perform the rebase. If
 ...
 ```
 
-### Excplicitly excluding some commits from rebase
+<a name="excplicitly-excluding-some-commits-from-rebase"></a>
 
-If for some reason you don't want to include some commits in your rebase PR, you can explicitly do it with `--exclude-commits` option that specifies a list of excluded commit hash prefixes.
+### Explicitly excluding some commits from rebase
+
+For one-off cleanup in replay mode, pass `--exclude-commits` with hash prefixes
+of the downstream commits selected for the current replay. Use their current
+hashes, which can change after a replay. Explicit exclusions work with any tag
+policy, including `none`.
 
 ```txt
 ...
---exclude-commits b359659 4a89f92 5f4130e \
+--exclude-commits <current_sha_prefix> <another_current_sha_prefix> \
 ...
 ```
+
+Run with `--dry-run` first and review the local replayed commits and diff.
+Review the generated PR before merging. Filtering skips selected commits
+during replay and leaves the originals in downstream history. Preserve
+the sync merge when merging the replay PR so later replays can use it to
+identify the carries.
 
 ## Manual Override
 
